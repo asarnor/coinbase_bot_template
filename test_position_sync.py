@@ -6,6 +6,7 @@ Run with:  python -m unittest test_position_sync    (no network, no extra depend
 import unittest
 
 from position_sync import (
+    BOT_CLIENT_ORDER_PREFIX,
     EXIT_AMBIGUOUS,
     EXIT_FAILED,
     EXIT_NOTHING_TO_SELL,
@@ -14,6 +15,7 @@ from position_sync import (
     balance_amounts,
     cancel_open_orders,
     coinbase_exchange_options,
+    is_bot_order,
     place_exit_order,
     reconcile_action,
 )
@@ -53,10 +55,13 @@ class FakeExchange:
         orders = sum(o["amount"] for o in self.orders.values() if o["status"] == "open" and o["side"] == "sell")
         return orders + self.external_hold
 
-    def add_resting_sell(self, amount, price):
-        order_id = f"old-{self.next_id}"
+    def add_resting_sell(self, amount, price, manual=False):
+        """A resting sell. Bot orders carry ccxt's "ccxt-<uuid>" client id; manual ones a plain uuid."""
+        order_id = f"{'manual' if manual else 'old'}-{self.next_id}"
+        client_id = f"{order_id}-uuid" if manual else f"ccxt-{order_id}-uuid"
         self.next_id += 1
-        self.orders[order_id] = {"id": order_id, "side": "sell", "amount": amount, "price": price, "status": "open"}
+        self.orders[order_id] = {"id": order_id, "clientOrderId": client_id, "side": "sell",
+                                 "amount": amount, "price": price, "status": "open"}
         return order_id
 
     # --- ccxt surface ----------------------------------------------------------
@@ -83,7 +88,8 @@ class FakeExchange:
         order_id = f"new-{self.next_id}"
         self.next_id += 1
         status = "closed" if self.limit_fills else "open"
-        self.orders[order_id] = {"id": order_id, "side": "sell", "amount": amount, "price": price, "status": status}
+        self.orders[order_id] = {"id": order_id, "clientOrderId": f"ccxt-{order_id}", "side": "sell",
+                                 "amount": amount, "price": price, "status": status}
         if self.limit_fills:
             self.total -= amount
         return {"id": order_id}
@@ -297,17 +303,81 @@ class AmbiguousExitTests(unittest.TestCase):
         self.assertEqual(result, EXIT_FAILED)
 
 
+class ManualOrderRegressionTests(unittest.TestCase):
+    """Dec 3 2026: the bot's BTC stop-loss cancelled the owner's manual $50,000 stop."""
+
+    def test_bot_exit_leaves_manual_stop_and_its_coins_alone(self):
+        bot_btc, manual_btc = 0.00077628, 0.00471788
+        ex = FakeExchange(base="BTC", total=bot_btc + manual_btc, price=54198.84, min_amount=0.00000001)
+        manual_stop = ex.add_resting_sell(manual_btc, price=50000.0, manual=True)
+
+        result = place_exit_order(
+            ex, "BTC/USD", "BTC", bot_btc, "Stop-loss",
+            use_limit_orders=True, limit_order_offset_pct=0.001,
+            enable_trading=True, force_market=True, sleep=no_sleep,
+        )
+
+        self.assertEqual(result, EXIT_SOLD)
+        self.assertNotIn(manual_stop, ex.cancelled)
+        self.assertEqual(ex.orders[manual_stop]["status"], "open")
+        self.assertEqual(len(ex.market_sells), 1)
+        self.assertAlmostEqual(ex.market_sells[0], bot_btc, places=8)
+        self.assertAlmostEqual(ex.total, manual_btc, places=8)
+
+    def test_manual_order_holding_the_bots_coins_is_not_cancelled(self):
+        ex = FakeExchange(total=1.0)
+        manual = ex.add_resting_sell(1.0, price=2800.0, manual=True)
+        result = place_exit_order(ex, "ETH/USD", "ETH", 1.0, "Stop-loss", False, 0.0, True,
+                                  force_market=True, sleep=no_sleep)
+        # The coins stay on hold: report it and retry, never cancel the owner's order.
+        self.assertEqual(result, EXIT_FAILED)
+        self.assertEqual(ex.orders[manual]["status"], "open")
+        self.assertEqual(ex.market_sells, [])
+
+
+class IsBotOrderTests(unittest.TestCase):
+    def test_ccxt_prefixed_client_id_is_the_bots(self):
+        self.assertTrue(is_bot_order({"clientOrderId": "ccxt-4d760580-6fca-4094-a70b-ebcca8626288"}))
+
+    def test_plain_uuid_from_app_is_manual(self):
+        self.assertFalse(is_bot_order({"clientOrderId": "9bd0ebe5-d0cc-460e-a6d1-d1e3f465fd4b"}))
+
+    def test_falls_back_to_raw_client_order_id(self):
+        self.assertTrue(is_bot_order({"info": {"client_order_id": "ccxt-abc"}}))
+
+    def test_missing_client_id_is_treated_as_manual(self):
+        self.assertFalse(is_bot_order({"id": "x"}))
+        self.assertFalse(is_bot_order({"clientOrderId": None, "info": None}))
+
+    def test_exchange_options_pin_the_prefix(self):
+        self.assertEqual(coinbase_exchange_options()["brokerId"] + "-", BOT_CLIENT_ORDER_PREFIX)
+
+
 class CancelOpenOrdersTests(unittest.TestCase):
     def test_cancels_only_requested_side(self):
         ex = FakeExchange(total=1.0)
         ex.add_resting_sell(0.2, 2500.0)
-        ex.orders["buy-1"] = {"id": "buy-1", "side": "buy", "amount": 0.1, "price": 1500.0, "status": "open"}
+        ex.orders["buy-1"] = {"id": "buy-1", "clientOrderId": "ccxt-buy-1", "side": "buy",
+                              "amount": 0.1, "price": 1500.0, "status": "open"}
         self.assertEqual(cancel_open_orders(ex, "ETH/USD", side="sell"), 1)
         self.assertEqual(ex.orders["buy-1"]["status"], "open")
 
+    def test_manual_orders_are_skipped_by_default(self):
+        ex = FakeExchange(total=1.0)
+        bot = ex.add_resting_sell(0.2, 2500.0)
+        manual = ex.add_resting_sell(0.3, 2600.0, manual=True)
+        self.assertEqual(cancel_open_orders(ex, "ETH/USD"), 1)
+        self.assertEqual(ex.cancelled, [bot])
+        self.assertEqual(ex.orders[manual]["status"], "open")
+
+    def test_manual_orders_cancelled_only_when_explicitly_asked(self):
+        ex = FakeExchange(total=1.0)
+        ex.add_resting_sell(0.3, 2600.0, manual=True)
+        self.assertEqual(cancel_open_orders(ex, "ETH/USD", only_bot_orders=False), 1)
+
     def test_skips_orders_for_other_symbols(self):
         ex = FakeExchange(total=1.0)
-        ex.orders["btc-1"] = {"id": "btc-1", "symbol": "BTC/USD", "side": "sell",
+        ex.orders["btc-1"] = {"id": "btc-1", "clientOrderId": "ccxt-btc-1", "symbol": "BTC/USD", "side": "sell",
                               "amount": 0.01, "price": 90000.0, "status": "open"}
         self.assertEqual(cancel_open_orders(ex, "ETH/USD"), 0)
         self.assertEqual(ex.orders["btc-1"]["status"], "open")

@@ -27,6 +27,14 @@ INSUFFICIENT_FUND. ``COINBASE_EXCHANGE_OPTIONS`` switches ccxt to the Advanced T
 v3 accounts endpoint, which reports ``available_balance`` (free) and ``hold`` (used)
 separately. ``place_exit_order`` also no longer closes a position whose coins are
 merely on hold; it reports the hold and retries later.
+
+Follow-up (Dec 3 2026): ``cancel_open_orders`` cancelled EVERY open order on the
+symbol, including orders the owner placed by hand. When the bot's BTC stop-loss fired
+it cancelled the owner's manual $50,000 stop-loss on a separate BTC buy, leaving that
+position unprotected. The bot now cancels only orders it placed itself. ccxt tags every
+Coinbase order it creates with ``client_order_id = "<brokerId>-<uuid>"``; orders from
+the Coinbase app, website or other tools carry a plain uuid. ``COINBASE_EXCHANGE_OPTIONS``
+pins ``brokerId`` so that prefix stays stable, and ``is_bot_order`` checks it.
 """
 import time
 from typing import Dict, Optional, Tuple
@@ -45,10 +53,28 @@ EXIT_AMBIGUOUS = "ambiguous"
 
 # ccxt options for the Coinbase exchange. ``fetchBalance`` must use the v3 Advanced Trade
 # accounts endpoint: the ccxt default (v2) reports every coin as free, holds included.
+# ``brokerId`` is the prefix ccxt puts on every client_order_id it sends ("ccxt" is
+# ccxt's own default); it is how the bot tells its orders apart from manual ones.
+BOT_BROKER_ID = "ccxt"
+BOT_CLIENT_ORDER_PREFIX = BOT_BROKER_ID + "-"
+
 COINBASE_EXCHANGE_OPTIONS = {
     "createMarketBuyOrderRequiresPrice": False,
     "fetchBalance": "v3PrivateGetBrokerageAccounts",
+    "brokerId": BOT_BROKER_ID,
 }
+
+
+def is_bot_order(order: Dict) -> bool:
+    """True when `order` was placed by this bot (through ccxt), False for manual orders.
+
+    An order with no client id at all is treated as not the bot's, so it is left alone.
+    """
+    client_id = order.get("clientOrderId")
+    if not client_id:
+        info = order.get("info")
+        client_id = info.get("client_order_id") if isinstance(info, dict) else None
+    return bool(client_id) and str(client_id).startswith(BOT_CLIENT_ORDER_PREFIX)
 
 
 def coinbase_exchange_options() -> Dict:
@@ -66,8 +92,13 @@ def balance_amounts(balance: Dict, currency: str) -> Tuple[float, float]:
     return free, max(total, free)
 
 
-def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None) -> int:
-    """Cancel resting orders on `symbol` (optionally only one side). Returns the count cancelled."""
+def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None,
+                       only_bot_orders: bool = True) -> int:
+    """Cancel resting orders on `symbol` (optionally only one side). Returns the count cancelled.
+
+    By default only the bot's own orders are cancelled; manual orders (e.g. a stop-loss
+    the owner set in the Coinbase app) are left in place.
+    """
     try:
         open_orders = exchange.fetch_open_orders(symbol) or []
     except Exception as exc:
@@ -82,6 +113,12 @@ def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None) -> int
             continue
         order_id = order.get("id")
         if not order_id:
+            continue
+        if only_bot_orders and not is_bot_order(order):
+            print(
+                f"[{symbol}] 🙅 Leaving non-bot {order.get('side', '')} order {order_id} alone "
+                f"(amount={order.get('amount')}, price={order.get('price')})"
+            )
             continue
         try:
             exchange.cancel_order(order_id, symbol)
@@ -166,7 +203,8 @@ def place_exit_order(
         print(f"[{base_currency}]    (Simulated - use --execute to enable real trading)")
         return EXIT_SOLD
 
-    # 1. Free anything an old order is holding.
+    # 1. Free anything an old order of the bot's is holding. Manual orders are left alone;
+    #    any coins they hold show up as "on hold" below and are not sold.
     cancel_open_orders(exchange, symbol)
 
     # 2. Size from the FREE balance. A missing/zero balance means there is nothing to sell;
