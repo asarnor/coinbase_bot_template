@@ -27,16 +27,29 @@ INSUFFICIENT_FUND. ``COINBASE_EXCHANGE_OPTIONS`` switches ccxt to the Advanced T
 v3 accounts endpoint, which reports ``available_balance`` (free) and ``hold`` (used)
 separately. ``place_exit_order`` also no longer closes a position whose coins are
 merely on hold; it reports the hold and retries later.
+
+Follow-up (Dec 3 2026): ``cancel_open_orders`` cancelled EVERY open order on the
+symbol, including orders the owner placed by hand. When the bot's BTC stop-loss fired
+it cancelled the owner's manual $50,000 stop-loss on a separate BTC buy, leaving that
+position unprotected. The bot now cancels only orders it placed itself. ccxt tags every
+Coinbase order it creates with ``client_order_id = "<brokerId>-<uuid>"``; orders from
+the Coinbase app, website or other tools carry a plain uuid. ``COINBASE_EXCHANGE_OPTIONS``
+pins ``brokerId`` so that prefix stays stable, and ``is_bot_order`` checks it.
 """
 import time
 from typing import Dict, Optional, Tuple
 
 from risk_limits import order_failure_is_ambiguous
 
-# Outcomes of place_exit_order. Only EXIT_SOLD means a sell actually executed (or was
-# simulated); EXIT_NOTHING_TO_SELL means the position is gone but nothing was sold, so
-# callers must not record realized P&L for it.
+# Outcomes of place_exit_order. EXIT_SOLD means the whole position was sold (or the
+# sale was simulated); EXIT_NOTHING_TO_SELL means the position is gone but nothing was
+# sold, so callers must not record realized P&L for it.
 EXIT_SOLD = "sold"
+# Part of the position was sold, but the rest is on hold at Coinbase (e.g. under a
+# manual order the bot must not cancel). The caller should record P&L only for the
+# amount sold (reported in `report["sold_amount"]`), keep tracking the remainder and
+# retry it later.
+EXIT_PARTIAL = "partial"
 EXIT_NOTHING_TO_SELL = "nothing_to_sell"
 EXIT_FAILED = "failed"
 # The sell request failed in a way that does not prove Coinbase rejected it (timeout,
@@ -45,10 +58,28 @@ EXIT_AMBIGUOUS = "ambiguous"
 
 # ccxt options for the Coinbase exchange. ``fetchBalance`` must use the v3 Advanced Trade
 # accounts endpoint: the ccxt default (v2) reports every coin as free, holds included.
+# ``brokerId`` is the prefix ccxt puts on every client_order_id it sends ("ccxt" is
+# ccxt's own default); it is how the bot tells its orders apart from manual ones.
+BOT_BROKER_ID = "ccxt"
+BOT_CLIENT_ORDER_PREFIX = BOT_BROKER_ID + "-"
+
 COINBASE_EXCHANGE_OPTIONS = {
     "createMarketBuyOrderRequiresPrice": False,
     "fetchBalance": "v3PrivateGetBrokerageAccounts",
+    "brokerId": BOT_BROKER_ID,
 }
+
+
+def is_bot_order(order: Dict) -> bool:
+    """True when `order` was placed by this bot (through ccxt), False for manual orders.
+
+    An order with no client id at all is treated as not the bot's, so it is left alone.
+    """
+    client_id = order.get("clientOrderId")
+    if not client_id:
+        info = order.get("info")
+        client_id = info.get("client_order_id") if isinstance(info, dict) else None
+    return bool(client_id) and str(client_id).startswith(BOT_CLIENT_ORDER_PREFIX)
 
 
 def coinbase_exchange_options() -> Dict:
@@ -66,8 +97,13 @@ def balance_amounts(balance: Dict, currency: str) -> Tuple[float, float]:
     return free, max(total, free)
 
 
-def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None) -> int:
-    """Cancel resting orders on `symbol` (optionally only one side). Returns the count cancelled."""
+def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None,
+                       only_bot_orders: bool = True) -> int:
+    """Cancel resting orders on `symbol` (optionally only one side). Returns the count cancelled.
+
+    By default only the bot's own orders are cancelled; manual orders (e.g. a stop-loss
+    the owner set in the Coinbase app) are left in place.
+    """
     try:
         open_orders = exchange.fetch_open_orders(symbol) or []
     except Exception as exc:
@@ -82,6 +118,12 @@ def cancel_open_orders(exchange, symbol: str, side: Optional[str] = None) -> int
             continue
         order_id = order.get("id")
         if not order_id:
+            continue
+        if only_bot_orders and not is_bot_order(order):
+            print(
+                f"[{symbol}] 🙅 Leaving non-bot {order.get('side', '')} order {order_id} alone "
+                f"(amount={order.get('amount')}, price={order.get('price')})"
+            )
             continue
         try:
             exchange.cancel_order(order_id, symbol)
@@ -136,6 +178,26 @@ def _nothing_free_result(base_currency: str, reason: str, free: float, total: fl
     return EXIT_NOTHING_TO_SELL
 
 
+def _sold_result(base_currency: str, amount: float, sold: float, free: float, total: float,
+                 dust: float, report: Optional[Dict]) -> str:
+    """EXIT_SOLD, or EXIT_PARTIAL when part of `amount` is left unsold because it is on hold.
+
+    `free`/`total` are the balance the last sale was sized from. A shortfall that is NOT
+    on hold (e.g. fees made the tracked amount slightly larger than the balance) still
+    counts as a full exit.
+    """
+    if report is not None:
+        report["sold_amount"] = sold
+    held_remainder = min(max(amount - sold, 0.0), max(total - free, 0.0))
+    if held_remainder > 0 and (not dust or held_remainder >= dust):
+        print(
+            f"[{base_currency}] ⚠️  Partial exit: sold {sold:.8f} of {amount:.8f} {base_currency}; "
+            f"{held_remainder:.8f} is on hold at Coinbase and stays tracked for a later retry."
+        )
+        return EXIT_PARTIAL
+    return EXIT_SOLD
+
+
 def _to_precision(exchange, symbol: str, amount: float) -> float:
     try:
         return float(exchange.amount_to_precision(symbol, amount))
@@ -155,18 +217,25 @@ def place_exit_order(
     force_market: bool = False,
     fill_wait_seconds: float = 5.0,
     sleep=time.sleep,
+    report: Optional[Dict] = None,
 ) -> str:
-    """Sell up to `amount` of `symbol`; return EXIT_SOLD, EXIT_NOTHING_TO_SELL, EXIT_FAILED
-    or EXIT_AMBIGUOUS.
+    """Sell up to `amount` of `symbol`; return EXIT_SOLD, EXIT_PARTIAL, EXIT_NOTHING_TO_SELL,
+    EXIT_FAILED or EXIT_AMBIGUOUS.
 
     EXIT_NOTHING_TO_SELL covers a zero balance or dust below the exchange minimum: the
     position should be closed (so the bot stops retrying), but no sale happened.
+
+    When `report` is a dict, ``report["sold_amount"]`` is set to the base amount sold on
+    EXIT_SOLD and EXIT_PARTIAL.
     """
     if not enable_trading:
         print(f"[{base_currency}]    (Simulated - use --execute to enable real trading)")
+        if report is not None:
+            report["sold_amount"] = amount
         return EXIT_SOLD
 
-    # 1. Free anything an old order is holding.
+    # 1. Free anything an old order of the bot's is holding. Manual orders are left alone;
+    #    any coins they hold show up as "on hold" below and are not sold.
     cancel_open_orders(exchange, symbol)
 
     # 2. Size from the FREE balance. A missing/zero balance means there is nothing to sell;
@@ -201,7 +270,7 @@ def place_exit_order(
             status = exchange.fetch_order(order_id, symbol) if order_id else {}
             if status.get("status") == "closed":
                 print(f"[{base_currency}] ✅ Limit exit filled")
-                return EXIT_SOLD
+                return _sold_result(base_currency, amount, sell_amount, free, total, dust, report)
         except Exception as exc:
             print(f"[{base_currency}] ❌ Limit exit failed: {exc}")
             if create_sent and order_id is None and order_failure_is_ambiguous(exc):
@@ -224,7 +293,7 @@ def place_exit_order(
                 return EXIT_FAILED
             if final.get("status") == "closed":
                 print(f"[{base_currency}] ✅ Limit exit filled before cancel; position closed")
-                return EXIT_SOLD
+                return _sold_result(base_currency, amount, sell_amount, free, total, dust, report)
             if final.get("status") == "open":
                 # Cancel failed and the order is still resting, holding the coins. Retry later.
                 return EXIT_FAILED
@@ -237,18 +306,19 @@ def place_exit_order(
         sell_amount = _to_precision(exchange, symbol, min(amount, free))
         if sell_amount <= 0 or (dust and sell_amount < dust):
             if limit_filled > 0:
-                print(f"[{base_currency}] ✅ Limit exit partially filled; remainder is dust. Position closed")
-                return EXIT_SOLD
+                print(f"[{base_currency}] ✅ Limit exit partially filled; no free remainder to sell")
+                return _sold_result(base_currency, amount, limit_filled, free, total, dust, report)
             return _nothing_free_result(
                 base_currency, reason, free, total, amount, dust,
                 "Nothing left to sell after cancelling the limit exit",
             )
 
     # 4. Market sell whatever is still free.
+    already_sold = limit_filled if (use_limit_orders and not force_market) else 0.0
     try:
         order = exchange.create_market_sell_order(symbol, sell_amount)
         print(f"[{base_currency}] ✅ {reason} market sell executed: {order.get('id', 'N/A')}")
-        return EXIT_SOLD
+        return _sold_result(base_currency, amount, already_sold + sell_amount, free, total, dust, report)
     except Exception as exc:
         print(f"[{base_currency}] ❌ {reason} sell failed: {exc}")
         if order_failure_is_ambiguous(exc):

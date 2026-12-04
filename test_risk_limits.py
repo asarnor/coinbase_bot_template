@@ -281,6 +281,16 @@ class RestoreDailyStateFromEventsTests(unittest.TestCase):
             state["symbol_last_entry_signal"]["BTC/USD"]["volume_ratio"], 1.4
         )
 
+    def test_partial_exit_pnl_counts_toward_the_daily_loss(self):
+        events = [
+            {"event_type": "exit_partial", "symbol": "BTC/USD", "status": "executed",
+             "payload_json": '{"estimated_pnl_usd": -1.5}'},
+            {"event_type": "exit_executed", "symbol": "BTC/USD", "status": "executed",
+             "payload_json": '{"estimated_pnl_usd": -2.0}'},
+        ]
+        state = restore_daily_state_from_events("2026-12-04", events, start_equity_usd=1000)
+        self.assertAlmostEqual(symbol_realized_pnl(state, "BTC/USD"), -3.5)
+
     def test_ignores_unexecuted_and_malformed_events(self):
         events = [
             {
@@ -538,6 +548,22 @@ class RestoreOpenPositionsTests(unittest.TestCase):
         ]
         self.assertIn("ETH/USD", restore_open_positions_from_events(events))
 
+    def test_partial_exit_shrinks_the_position(self):
+        events = [
+            {"event_type": "entry_executed", "symbol": "BTC/USD", "price": 54671.32, "amount": 0.005},
+            {"event_type": "exit_partial", "symbol": "BTC/USD", "status": "executed", "amount": 0.002},
+        ]
+        restored = restore_open_positions_from_events(events)
+        self.assertAlmostEqual(restored["BTC/USD"]["amount"], 0.003)
+        self.assertAlmostEqual(restored["BTC/USD"]["entry_price"], 54671.32)
+
+    def test_partial_exit_of_everything_closes_the_position(self):
+        events = [
+            {"event_type": "entry_executed", "symbol": "BTC/USD", "price": 54671.32, "amount": 0.005},
+            {"event_type": "exit_partial", "symbol": "BTC/USD", "status": "executed", "amount": 0.005},
+        ]
+        self.assertEqual(restore_open_positions_from_events(events), {})
+
     def test_sync_resize_without_an_entry_does_not_create_one(self):
         events = [{"event_type": "position_synced", "symbol": "ETH/USD", "status": "resize", "amount": 1.0}]
         self.assertEqual(restore_open_positions_from_events(events), {})
@@ -677,6 +703,25 @@ class JournalLifecycleQueryTests(unittest.TestCase):
         self.assertEqual([row["event_type"] for row in rows], ["entry_executed", "exit_executed"])
         restored = restore_open_positions_from_events(rows)
         self.assertEqual(restored, {})
+
+    def test_lifecycle_query_includes_partial_exits(self):
+        import os
+        import tempfile
+        import time as _time
+
+        from trading_journal import TradingJournal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "journal.db")
+            journal = TradingJournal(database_url=None, sqlite_path=path, enabled=True)
+            journal.log_event("entry_executed", symbol="BTC/USD", status="executed", price=54671.32, amount=0.005)
+            _time.sleep(0.01)
+            journal.log_event("exit_partial", symbol="BTC/USD", status="executed", price=54198.84, amount=0.002)
+            rows = journal.get_trade_lifecycle_events()
+            journal.close()
+
+        self.assertEqual([row["event_type"] for row in rows], ["entry_executed", "exit_partial"])
+        self.assertAlmostEqual(restore_open_positions_from_events(rows)["BTC/USD"]["amount"], 0.003)
 
     def test_lifecycle_query_limit_keeps_the_newest_events_in_order(self):
         import os

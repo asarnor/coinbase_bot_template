@@ -135,7 +135,7 @@ def build_report_markdown(
 ) -> str:
     effective_end_snapshot = end_snapshot or current_snapshot
     buys = [event for event in events if event["event_type"] == "entry_executed"]
-    sells = [event for event in events if event["event_type"] == "exit_executed"]
+    sells = [event for event in events if event["event_type"] in ("exit_executed", "exit_partial")]
     warnings = [event for event in events if event["event_type"] in {"warning", "runtime_error"}]
 
     blocked_counts = Counter()
@@ -150,7 +150,7 @@ def build_report_markdown(
                 entry_candidates += 1
             for reason in payload.get("blocked_reasons", []):
                 blocked_counts[reason] += 1
-        elif event["event_type"] == "exit_executed":
+        elif event["event_type"] in ("exit_executed", "exit_partial"):
             realized_pnl += payload.get("estimated_pnl_usd", 0.0) or 0.0
         elif event["event_type"] == "regime_changed":
             regime_value = payload.get("regime") or event.get("regime")

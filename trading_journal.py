@@ -297,7 +297,7 @@ class TradingJournal:
         token = self.param_token
         sql = (
             "SELECT * FROM bot_events "
-            "WHERE event_type IN ('entry_executed', 'exit_executed', "
+            "WHERE event_type IN ('entry_executed', 'exit_executed', 'exit_partial', "
             "'position_closed_without_sale', 'position_synced') "
             "ORDER BY created_at DESC "
             f"LIMIT {token}"

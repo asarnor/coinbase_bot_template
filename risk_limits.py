@@ -122,7 +122,7 @@ def restore_daily_state_from_events(
                 if key in payload
             }
             record_trade(state, symbol, signal=signal or None)
-        elif event_type == "exit_executed" and symbol and status == "executed":
+        elif event_type in ("exit_executed", "exit_partial") and symbol and status == "executed":
             pnl = _as_float(payload.get("estimated_pnl_usd"))
             if pnl is not None:
                 record_realized_pnl(state, symbol, pnl)
@@ -338,9 +338,10 @@ def restore_open_positions_from_events(events: List[Dict]) -> Dict[str, Dict]:
 
     `entry_executed` opens a position (only live fills, `status == "executed"`;
     simulated dry-run fills are ignored). `exit_executed`, `position_closed_without_sale`
-    and a `position_synced` "clear" close it; a `position_synced` "resize" updates its
-    amount. Startup balance reconciliations are ignored so a previous mark-price
-    estimate cannot be treated as a real entry on the next restart.
+    and a `position_synced` "clear" close it; an `exit_partial` shrinks it by the amount
+    sold; a `position_synced` "resize" updates its amount. Startup balance
+    reconciliations are ignored so a previous mark-price estimate cannot be treated as a
+    real entry on the next restart.
     """
     open_positions: Dict[str, Dict] = {}
     for event in events:
@@ -348,7 +349,8 @@ def restore_open_positions_from_events(events: List[Dict]) -> Dict[str, Dict]:
         symbol = event.get("symbol")
         if not symbol:
             continue
-        if event_type in ("entry_executed", "exit_executed") and (event.get("status") or "executed") != "executed":
+        if (event_type in ("entry_executed", "exit_executed", "exit_partial")
+                and (event.get("status") or "executed") != "executed"):
             # Simulated (dry-run) fills never touched the exchange.
             continue
         if event_type == "entry_executed":
@@ -358,6 +360,12 @@ def restore_open_positions_from_events(events: List[Dict]) -> Dict[str, Dict]:
             }
         elif event_type in ("exit_executed", "position_closed_without_sale"):
             open_positions.pop(symbol, None)
+        elif event_type == "exit_partial" and symbol in open_positions:
+            remaining = open_positions[symbol]["amount"] - _safe_float(event.get("amount"))
+            if remaining > 0:
+                open_positions[symbol]["amount"] = remaining
+            else:
+                open_positions.pop(symbol, None)
         elif event_type == "position_synced":
             status = event.get("status")
             if status == "clear":
