@@ -18,6 +18,7 @@ from portfolio_utils import fetch_portfolio_snapshot
 from position_sync import (
     EXIT_AMBIGUOUS,
     EXIT_NOTHING_TO_SELL,
+    EXIT_PARTIAL,
     EXIT_SOLD,
     ExitBackoff,
     balance_amounts,
@@ -1226,6 +1227,7 @@ while True:
                     )
                     continue
 
+                exit_report = {}
                 exit_result = place_exit_order(
                     exchange,
                     symbol,
@@ -1237,6 +1239,7 @@ while True:
                     enable_trading,
                     # A breached stop always exits at market, whatever the trigger.
                     force_market=stop_hit,
+                    report=exit_report,
                 )
                 if exit_result == EXIT_AMBIGUOUS:
                     halt_symbol_orders(
@@ -1279,6 +1282,33 @@ while True:
                     )
                     record_realized_pnl(daily_state, symbol, estimated_pnl)
                     reset_position_state(pos, record_exit=True)
+                elif exit_result == EXIT_PARTIAL:
+                    # Only part was sold; the rest is on hold (e.g. under a manual order).
+                    # Book P&L for what was sold, keep tracking the remainder, and back off
+                    # before retrying it.
+                    sold_amount = min(float(exit_report.get("sold_amount") or 0.0), pos["position_amount"])
+                    remaining_amount = pos["position_amount"] - sold_amount
+                    estimated_pnl = (price - entry_price) * sold_amount
+                    delay = exit_backoff.record_failure(symbol)
+                    exit_payload["estimated_pnl_usd"] = estimated_pnl
+                    exit_payload["remaining_amount"] = remaining_amount
+                    exit_payload["retry_in_seconds"] = delay
+                    journal.log_event(
+                        "exit_partial",
+                        symbol=symbol,
+                        profile=profile_name,
+                        regime=regime_label,
+                        side="sell",
+                        reason=exit_reason,
+                        status="executed",
+                        price=price,
+                        amount=sold_amount,
+                        cost_usd=price * sold_amount,
+                        profit_pct=profit_pct,
+                        payload=exit_payload,
+                    )
+                    record_realized_pnl(daily_state, symbol, estimated_pnl)
+                    pos["position_amount"] = remaining_amount
                 else:
                     delay = exit_backoff.record_failure(symbol)
                     journal.log_event(

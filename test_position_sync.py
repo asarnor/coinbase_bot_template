@@ -10,6 +10,7 @@ from position_sync import (
     EXIT_AMBIGUOUS,
     EXIT_FAILED,
     EXIT_NOTHING_TO_SELL,
+    EXIT_PARTIAL,
     EXIT_SOLD,
     ExitBackoff,
     balance_amounts,
@@ -56,7 +57,8 @@ class FakeExchange:
         return orders + self.external_hold
 
     def add_resting_sell(self, amount, price, manual=False):
-        """A resting sell. Bot orders carry ccxt's "ccxt-<uuid>" client id; manual ones a plain uuid."""
+        """A resting sell. Bot orders get a "ccxt-" client id prefix, as ccxt sets it; manual
+        ones get any client id without that prefix, which is all production code relies on."""
         order_id = f"{'manual' if manual else 'old'}-{self.next_id}"
         client_id = f"{order_id}-uuid" if manual else f"ccxt-{order_id}-uuid"
         self.next_id += 1
@@ -221,12 +223,16 @@ class HoldsAndBalanceSourceTests(unittest.TestCase):
         self.assertEqual(result, EXIT_FAILED)
         self.assertEqual(ex.market_sells, [])
 
-    def test_partial_hold_sells_only_the_free_part(self):
+    def test_partial_hold_sells_only_the_free_part_and_reports_partial(self):
         ex = FakeExchange(total=1.0, external_hold=0.4)
-        result = place_exit_order(ex, "ETH/USD", "ETH", 1.0, "Stop-loss", False, 0.0, True, sleep=no_sleep)
-        self.assertEqual(result, EXIT_SOLD)
+        report = {}
+        result = place_exit_order(ex, "ETH/USD", "ETH", 1.0, "Stop-loss", False, 0.0, True,
+                                  sleep=no_sleep, report=report)
+        # The held 0.4 was not sold, so this must not read as a full exit.
+        self.assertEqual(result, EXIT_PARTIAL)
         self.assertEqual(len(ex.market_sells), 1)
         self.assertAlmostEqual(ex.market_sells[0], 0.6, places=8)
+        self.assertAlmostEqual(report["sold_amount"], 0.6, places=8)
 
     def test_hold_found_after_cancelling_limit_exit_keeps_position(self):
         ex = FakeExchange(total=0.5, limit_fills=False)
@@ -323,6 +329,51 @@ class ManualOrderRegressionTests(unittest.TestCase):
         self.assertEqual(len(ex.market_sells), 1)
         self.assertAlmostEqual(ex.market_sells[0], bot_btc, places=8)
         self.assertAlmostEqual(ex.total, manual_btc, places=8)
+
+    def test_manual_order_covering_some_bot_coins_gives_a_partial_exit(self):
+        # The owner's stop covers 0.004 BTC, more than their own 0.003: 0.001 of it is the bot's.
+        ex = FakeExchange(base="BTC", total=0.005, price=54198.84, min_amount=0.00000001)
+        manual = ex.add_resting_sell(0.004, price=50000.0, manual=True)
+        report = {}
+        result = place_exit_order(ex, "BTC/USD", "BTC", 0.002, "Stop-loss", True, 0.001, True,
+                                  force_market=True, sleep=no_sleep, report=report)
+        self.assertEqual(result, EXIT_PARTIAL)
+        self.assertAlmostEqual(report["sold_amount"], 0.001, places=8)
+        self.assertEqual(ex.orders[manual]["status"], "open")
+
+    def test_fee_rounding_shortfall_is_still_a_full_exit(self):
+        # Tracked slightly more than the balance (fees), nothing on hold: a normal exit.
+        ex = FakeExchange(total=0.998)
+        report = {}
+        result = place_exit_order(ex, "ETH/USD", "ETH", 1.0, "Stop-loss", False, 0.0, True,
+                                  sleep=no_sleep, report=report)
+        self.assertEqual(result, EXIT_SOLD)
+        self.assertAlmostEqual(report["sold_amount"], 0.998, places=8)
+
+    def test_partial_limit_fill_with_held_remainder_is_partial(self):
+        ex = FakeExchange(total=1.0, limit_fills=False)
+
+        def fill_half_then_lock(order_id, symbol):
+            FakeExchange.cancel_order(ex, order_id, symbol)
+            ex.orders[order_id]["filled"] = 0.5
+            ex.total -= 0.5
+            ex.external_hold = 0.5  # the rest got locked meanwhile
+
+        ex.cancel_order = fill_half_then_lock
+        report = {}
+        result = place_exit_order(ex, "ETH/USD", "ETH", 1.0, "Profit-taking", True, 0.001, True,
+                                  sleep=no_sleep, report=report)
+        self.assertEqual(result, EXIT_PARTIAL)
+        self.assertAlmostEqual(report["sold_amount"], 0.5, places=8)
+        self.assertEqual(ex.market_sells, [])
+
+    def test_full_exit_reports_the_sold_amount(self):
+        ex = FakeExchange(total=0.5, limit_fills=True)
+        report = {}
+        result = place_exit_order(ex, "ETH/USD", "ETH", 0.5, "Profit-taking", True, 0.001, True,
+                                  sleep=no_sleep, report=report)
+        self.assertEqual(result, EXIT_SOLD)
+        self.assertAlmostEqual(report["sold_amount"], 0.5, places=8)
 
     def test_manual_order_holding_the_bots_coins_is_not_cancelled(self):
         ex = FakeExchange(total=1.0)
